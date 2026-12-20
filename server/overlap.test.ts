@@ -169,6 +169,118 @@ test('a note the working agent did not read goes with its next turn (flushPendin
   assert.equal(o.takePending(a.id), '');
 });
 
+test('an idle chat has its warning on disk as soon as the pair is recorded', () => {
+  archiveAll();
+  o.resetOverlap();
+  const a = chat('Login crash fix', 'ann', annTree);
+  const b = chat('Vault cleanup', 'bob', bobTree);
+  store.updateTask(a.id, { busy: true });
+  store.updateTask(b.id, { notes: ['earlier note'] });
+  edit(a.id, path.join(annTree, 'server/vault.ts'));
+  edit(b.id, path.join(bobTree, 'server/vault.ts'));
+  assert.ok(store.flushTasks());
+
+  assert.equal(o.checkOverlaps(), 1);
+  // Read the file before the store's delayed write can run, just as a new process would.
+  const saved = JSON.parse(fs.readFileSync(path.join(data, 'tasks.json'), 'utf8')) as Array<typeof b>;
+  const notes = saved.find((t) => t.id === b.id)?.notes ?? [];
+  assert.equal(notes.length, 2);
+  assert.equal(notes[0], 'earlier note');
+  assert.match(notes[1], new RegExp(a.id));
+});
+
+test('an unread overlap note survives a restart before the busy agent finishes its turn', () => {
+  archiveAll();
+  o.resetOverlap();
+  const a = chat('Login crash fix', 'ann', annTree);
+  const b = chat('Vault cleanup', 'bob', bobTree);
+  store.updateTask(a.id, { status: 'working', busy: true });
+  edit(a.id, path.join(annTree, 'server/vault.ts'));
+  edit(b.id, path.join(bobTree, 'server/vault.ts'));
+
+  const now = Date.now();
+  assert.equal(o.checkOverlaps(now), 1);
+  assert.equal(store.getTask(b.id)?.notes?.length, 1, 'the idle chat has its note');
+
+  // Restart before the busy agent calls another tool or finishes its turn.
+  o.resetOverlap();
+  assert.equal(o.checkOverlaps(now + 60_000), 0, 'the pair is still remembered');
+  o.flushPending(a.id);
+  const notes = store.getTask(a.id)?.notes ?? [];
+  assert.equal(notes.length, 1, 'the busy chat should still have its note for the next turn');
+  assert.match(notes[0], new RegExp(b.id));
+  assert.equal(rows(a.id).length, 1);
+});
+
+test('a tool call takes queued notes once across restarts and leaves other task notes alone', () => {
+  archiveAll();
+  o.resetOverlap();
+  const a = chat('Busy chat', 'ann');
+  store.updateTask(a.id, { status: 'working', busy: true, notes: ['next turn'] });
+  o.tell(a.id, 'first');
+  o.tell(a.id, 'second');
+
+  o.resetOverlap();
+  assert.equal(o.takePending(a.id), 'first\n\nsecond');
+  o.resetOverlap();
+  assert.equal(o.takePending(a.id), '');
+  o.flushPending(a.id);
+  assert.deepEqual(store.getTask(a.id)?.notes, ['next turn']);
+});
+
+test('a restart between writing task notes and clearing the queue does not replay a batch', () => {
+  archiveAll();
+  o.resetOverlap();
+  const a = chat('Busy chat', 'ann');
+  store.updateTask(a.id, { busy: true, notes: ['earlier'] });
+  o.tell(a.id, 'same text');
+  o.tell(a.id, 'second');
+  const file = path.join(data, 'overlap.json');
+  const queued = fs.readFileSync(file);
+  o.flushPending(a.id);
+
+  // Recreate the two disk snapshots a crash leaves before the queue rename.
+  fs.writeFileSync(file, queued);
+  o.resetOverlap();
+  o.flushPending(a.id);
+  assert.deepEqual(store.getTask(a.id)?.notes, ['earlier', 'same text', 'second']);
+  o.tell(a.id, 'same text');
+  o.resetOverlap();
+  assert.equal(o.takePending(a.id), 'same text', 'a new note with identical text is still delivered');
+});
+
+test('a failed queue write leaves the tool result alone and the unread note available for retry', async () => {
+  archiveAll();
+  o.resetOverlap();
+  const a = chat('Busy chat', 'ann');
+  store.updateTask(a.id, { busy: true });
+  o.tell(a.id, 'first');
+  const { handleMcp } = await import('./runner.ts');
+  const call = () => handleMcp(a.id, { id: 1, method: 'tools/call', params: { name: 'project_chats' } });
+  const tmp = path.join(data, 'overlap.json.tmp');
+  fs.mkdirSync(tmp);
+  try {
+    const reply = await call();
+    assert.doesNotMatch(JSON.stringify(reply), /EISDIR|isError":true|first/);
+    assert.deepEqual(reply, await call());
+  } finally {
+    fs.rmdirSync(tmp);
+  }
+  o.tell(a.id, 'second');
+  o.resetOverlap();
+  assert.equal(o.takePending(a.id), 'first\n\nsecond');
+  assert.equal(o.takePending(a.id), '');
+});
+
+test('pending notes saved before batch IDs remain readable', () => {
+  archiveAll();
+  const a = chat('Older queue', 'ann');
+  const file = path.join(data, 'overlap.json');
+  fs.writeFileSync(file, JSON.stringify({ pending: { [a.id]: ['older note'] } }));
+  o.resetOverlap();
+  assert.equal(o.takePending(a.id), 'older note');
+});
+
 test('one person on one branch is a merge card (streams.ts), no overlap note', () => {
   archiveAll();
   o.resetOverlap();

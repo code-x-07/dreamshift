@@ -2295,6 +2295,8 @@ async function runTurn(task0: Task, text: string, mode: Mode, by: UserBy, askId?
   const command = !!run.commandOnly;
   const answers = (fromPerson || (by === 'system' && !!askId)) && !redelivered && !explain && !command;
   const note = answers ? markAnswered(task.id, askId, who, by === 'person' ? ownText(task.id, evIds, text) : null, evIds[0]) : '';
+  // A restart can skip the previous turn's flush. Recover its unread overlap notes before reading task notes.
+  if (!command && !task.incognito) flushPending(task.id);
   // Notes Dreamshift kept for this turn (a part split off while the agent was idle).
   const kept = command ? [] : getTask(task.id)?.notes ?? [];
   if (kept.length) updateTask(task.id, { notes: [] });

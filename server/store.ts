@@ -166,6 +166,8 @@ export type Task = {
   judgingStop?: number | null;
   /** Dreamshift's notes for the agent's next turn (streams.ts: a part was split off while it was idle). */
   notes?: string[];
+  /** Last overlap batch copied into notes, saved with them so restart recovery cannot replay it. */
+  overlapBatchId?: string;
   /** Messages no session read: a turn found no usable Claude account (all at their limit), so none started. The next
    *  turn (the one after the limit) hands them to the agent first (runner.ts runTurn). `evIds`: their chat events. */
   unread?: { text: string; evIds: string[] }[];

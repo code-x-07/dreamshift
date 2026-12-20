@@ -13,11 +13,12 @@
 //
 // A note reaches a working Claude Code agent at its next tool call (a PostToolUse hook, `takePending`), else with its
 // next turn (`Task.notes`). Nothing wakes an idle agent. TASKDESK_OVERLAP=off turns all of it off.
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { activity, refOf } from './activity.ts';
 import { getPerson, isMultiplayer } from './people.ts';
-import { type ChatEvent, type Task, DATA_DIR, getEvents, getTask, isHiddenTask, listTasks, updateTask } from './store.ts';
+import { type ChatEvent, type Task, DATA_DIR, flushTasks, getEvents, getTask, isHiddenTask, listTasks, updateTask } from './store.ts';
 import { type WorkInfo, cachedWorkInfo, hasWorkInfo, oneLine, pairKey, workInfo } from './streams.ts';
 import { gitOf, type GitPlace } from './gitplace.ts';
 import { readTextSafe } from './safefile.ts';
@@ -380,36 +381,78 @@ export function reachableFrom(taskId: string, now = Date.now()): Task[] {
   return [...peersOf(taskId, now), ...ownChatsOf(taskId)].filter((t) => !seen.has(t.id) && !!seen.add(t.id));
 }
 
-// Notes waiting for their agent's next step (a working Claude Code session reads them in its PostToolUse hook).
-const pending = new Map<string, string[]>();
+// Queue first so a failed task write can leave the note in overlap.json for the next turn.
+function queueNote(s: State, taskId: string, text: string) {
+  const batch = s.pending[taskId] ??= { id: randomUUID(), notes: [] };
+  batch.notes.push(text);
+}
 
-/** Gives an agent a note: at its next tool call while it works, else with its next turn. Never wakes it. */
-export function tell(taskId: string, text: string) {
-  const t = getTask(taskId);
-  if (!t) return;
-  if (t.busy) pending.set(taskId, [...(pending.get(taskId) ?? []), text]);
-  else updateTask(taskId, { notes: [...(t.notes ?? []), text] });
+/** Move unread notes to the task store in one write, even when a check finds many idle chats. */
+function moveToTasks(s: State, ids: Iterable<string>): boolean {
+  const previous = new Map<string, Pick<Task, 'notes' | 'overlapBatchId'>>();
+  for (const id of ids) {
+    const batch = s.pending[id];
+    const t = getTask(id);
+    if (!batch || !t) continue;
+    previous.set(id, { notes: t.notes, overlapBatchId: t.overlapBatchId });
+    updateTask(id, { notes: [...(t.notes ?? []), ...batch.notes], overlapBatchId: batch.id });
+  }
+  if (!previous.size) return false;
+  // updateTask normally waits a second. Finish writing before removing the queued copies.
+  if (!flushTasks()) {
+    for (const [id, patch] of previous) updateTask(id, patch);
+    return false;
+  }
+  for (const id of previous.keys()) delete s.pending[id];
+  return true;
+}
+
+/** Gives an agent a note without waking it. */
+export function tell(taskId: string, text: string, now = Date.now()) {
+  const task = getTask(taskId);
+  if (!task) return;
+  const s = load();
+  queueNote(s, taskId, text);
+  save(now);
+  if (!task.busy) flushBatches(s, [taskId], now);
 }
 
 /** The notes waiting for a working agent (the hook), taken. */
 export function takePending(taskId: string): string {
-  const n = pending.get(taskId);
-  pending.delete(taskId);
-  return n?.join('\n\n') ?? '';
+  const s = load();
+  const batch = s.pending[taskId];
+  if (!batch) return '';
+  delete s.pending[taskId];
+  try {
+    save(Date.now());
+  } catch (err) {
+    // A failed acknowledgement must not turn a successful tool call into an error.
+    s.pending[taskId] = batch;
+    console.error('[overlap] could not acknowledge notes, will retry:', err);
+    return '';
+  }
+  return batch.notes.join('\n\n');
 }
 
-/** At the end of a turn: what its agent did not read yet waits for the next turn. */
+function flushBatches(s: State, ids: Iterable<string>, now: number) {
+  if (!moveToTasks(s, ids)) return;
+  try {
+    save(now);
+  } catch (err) {
+    // The task already holds the notes and their batch ID. Recovery ignores the stale queue.
+    console.error('[overlap] could not clear transferred notes:', err);
+  }
+}
+
+/** Carry unread notes into the next turn, including after an interrupted turn. */
 export function flushPending(taskId: string) {
-  const n = pending.get(taskId);
-  if (!n?.length) return;
-  pending.delete(taskId);
-  const t = getTask(taskId);
-  if (t) updateTask(taskId, { notes: [...(t.notes ?? []), ...n] });
+  const s = load();
+  if (s.pending[taskId]) flushBatches(s, [taskId], Date.now());
 }
 
-// ---- What was told and which peers were named (data/overlap.json) ----
+// ---- What was told, named and queued (data/overlap.json) ----
 
-type State = { told: Record<string, number>; named: Record<string, string[]> };
+type State = { told: Record<string, number>; named: Record<string, string[]>; pending: Record<string, { id: string; notes: string[] }> };
 const RETENTION = 7 * 86_400_000;
 const STATE_FILE = () => path.join(DATA_DIR, 'overlap.json');
 let state: State | null = null;
@@ -425,9 +468,19 @@ function load(): State {
         if (clean.length) named[id] = clean;
       }
     }
-    state = { told: s.told && typeof s.told === 'object' ? s.told : {}, named };
+    const pending: State['pending'] = {};
+    for (const [id, saved] of Object.entries(s.pending ?? {})) {
+      // Older queues stored one plain array per task. Its ID must survive a restart mid-transfer.
+      const batch = Array.isArray(saved) ? { id: 'legacy', notes: saved } : saved;
+      if (!batch || typeof batch.id !== 'string' || !batch.id) continue;
+      // tasks.json may have committed the transfer just before the process stopped.
+      if (getTask(id)?.overlapBatchId === batch.id) continue;
+      const notes = batch.notes;
+      if (Array.isArray(notes) && notes.length && notes.every((n) => typeof n === 'string')) pending[id] = batch;
+    }
+    state = { told: s.told && typeof s.told === 'object' ? s.told : {}, named, pending };
   } catch {
-    state = { told: {}, named: {} };
+    state = { told: {}, named: {}, pending: {} };
   }
   return state;
 }
@@ -447,6 +500,7 @@ function save(now: number) {
     if (live.length) s.named[id] = live;
     else delete s.named[id];
   }
+  for (const id of Object.keys(s.pending)) if (!getTask(id)) delete s.pending[id];
   const tmp = `${STATE_FILE()}.tmp`;
   fs.writeFileSync(tmp, JSON.stringify(s));
   fs.renameSync(tmp, STATE_FILE());
@@ -482,6 +536,7 @@ export function checkOverlaps(now = Date.now()): number {
     && [...streams.get(a.id)!].some((branch) => streams.get(b.id)!.has(branch));
   const s = load();
   let told = 0;
+  const idle = new Set<string>();
   // At most NOTES_PER_HOUR notes per chat: nine copies of one chat need not hear of each other 72 times.
   for (const [id, times] of heard) {
     const recent = times.filter((t) => now - t < 3600_000);
@@ -506,12 +561,17 @@ export function checkOverlaps(now = Date.now()): number {
     const label = 'files' in o ? `Changes the same files (${fileList(o.files, 3)}) as` : 'Looks like the same work as';
     for (const [me, other] of [[a, b], [b, a]]) {
       addNamed(s, me.id, [other.id]);
-      tell(me.id, 'files' in o ? overlapNote(me, other, o, nameOf) : similarNote(me, other, nameOf));
+      if (!me.busy) idle.add(me.id);
+      queueNote(s, me.id, 'files' in o ? overlapNote(me, other, o, nameOf) : similarNote(me, other, nameOf));
       activity(me.id, 'overlap', label, { ref: refOf(other.id) });
     }
     told++;
   }
-  if (told) save(now);
+  if (told) {
+    // Persist every warning with its pair history before moving any of them to tasks.json.
+    save(now);
+    if (idle.size) flushBatches(s, idle, now);
+  }
   return told;
 }
 
@@ -532,11 +592,10 @@ export function tellChat(fromId: string, toId: string, text: string, now = Date.
   if (times.length >= TELL_PER_HOUR) return { ok: false, text: `Not sent: at most ${TELL_PER_HOUR} notes to one chat per hour. Ask your person if you need more.` };
   toldNotes.set(key, [...times, now]);
   const s = load();
-  const changedTo = addNamed(s, to.id, [fromId]);
-  const changedFrom = addNamed(s, fromId, [to.id]);
-  if (changedTo || changedFrom) save(now);
+  addNamed(s, to.id, [fromId]);
+  addNamed(s, fromId, [to.id]);
   const me = owners(liveOf(from, now));
-  tell(to.id, tellNote(me, owners(liveOf(to, now)), text, nameOf));
+  tell(to.id, tellNote(me, owners(liveOf(to, now)), text, nameOf), now);
   activity(to.id, 'overlap', `Note from another chat: ${oneLine(text, 240)}`, { ref: refOf(fromId) });
   return { ok: true, text: `Sent. The agent of “${to.title}” reads it at its next step${to.busy ? '' : ' (with its next turn; it is not working now)'}; its chat shows the note.` };
 }
@@ -558,7 +617,6 @@ export function startOverlap() {
 /** For tests: forget what is in memory (the file stays). */
 export function resetOverlap() {
   state = null;
-  pending.clear();
   toldNotes.clear();
   heard.clear();
 }
